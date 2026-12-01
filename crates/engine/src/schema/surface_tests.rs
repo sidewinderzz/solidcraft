@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    FairParams, OffsetParams, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams, ThickenParams,
-    UnstitchParams, UntrimParams,
+    FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
+    ThickenParams, UnstitchParams, UntrimParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -78,10 +78,14 @@ fn schemas_and_the_key_check_agree() {
         keys
     };
     assert_keys(input_schema_for::<StitchParams>(), &with(&["bodies", "tolerance"]));
+    assert_keys(
+        input_schema_for::<PatchParams>(),
+        &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
+    );
     assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "faces"]));
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
     assert_keys(input_schema_for::<ThickenParams>(), &with(&["bodies", "operation", "symmetric", "targets", "thickness", "touching"]));
-    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "tolerance"]));
+    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "stays_surface", "tolerance"]));
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
@@ -347,12 +351,18 @@ fn assert_sheet_keeps_todays_errors(id: &str, calls: &[Value]) {
 fn surface_extend_and_trim_contracts_and_replies() {
     assert_keys(
         input_schema_for::<SurfaceExtendParams>(),
-        &["body", "body_name", "body_names", "distance", "edges", "mode", "name", "neighbours", "participants", "up_to"],
+        &["angle", "body", "body_name", "body_names", "distance", "edges", "mode", "name", "neighbours", "participants", "stays_surface", "up_to"],
     );
     assert_keys(
         input_schema_for::<SurfaceTrimParams>(),
         &["body", "body_name", "body_names", "curves", "extend", "keep", "keep_with", "name", "participants", "plane", "stitch", "tool", "with"],
     );
+    let trim_schema = input_schema_for::<SurfaceTrimParams>();
+    let trim_schema = trim_schema.as_value();
+    for tool in [json!({"body": "Cutter"}), json!({"body": "Cutter", "point": [0, 3, 0]})] {
+        let params = json!({"body": "Sheet", "tool": tool, "keep": [2, 1, 0]});
+        assert!(conforms(trim_schema, trim_schema, &params), "{params}");
+    }
     assert_strict_keeps_todays_errors(&[
         ("surface.extend", json!({})),
         ("surface.extend", json!({"body": 3})),
@@ -370,6 +380,8 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "wavy"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": 3}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "bounds", "mode": "tangent"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "angle": "10 deg"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "5 mm"}),
         ],
     );
     assert_sheet_keeps_todays_errors(
@@ -382,6 +394,8 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "keep": [8, 5, 0], "with": 3}),
             json!({"body": "Sheet", "keep": [8, 5, 0], "with": "Sheet"}),
             json!({"body": "Sheet", "keep": [8, 5, 0], "tool": {"point": [0, 0, 0]}}),
+            json!({"body": "Sheet", "keep": [8, 5, 0], "tool": {"body": "Sheet"}}),
+            json!({"body": "Sheet", "keep": [8, 5, 0], "tool": {"body": "Sheet", "point": null}}),
             json!({"body": "Sheet", "keep": [8, 5, 0], "tool": {"body": "Sheet", "point": [0, 0, 0]}, "curves": {"sketch": "S"}}),
             json!({"body": "Sheet", "keep": [8, 5, 0], "curves": {"sketch": "Nope"}}),
             json!({"body": "Sheet", "keep": [8, 5, 0], "plane": "XY", "stitch": true}),
@@ -394,6 +408,7 @@ fn surface_extend_and_trim_contracts_and_replies() {
         ("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": "5 mm", "name": "Out"})),
         ("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "tangent", "neighbours": false})),
         ("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"origin": [15, 0, 0], "normal": [1, 0, 0]}})),
+        ("surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "30 deg"})),
         ("surface.trim", json!({"body": "Sheet", "plane": cut, "keep": [8, 5, 0], "name": "Half"})),
         ("surface.trim", json!({"body": "Sheet", "plane": cut, "keep": [[8, 5, 0]]})),
     ];
@@ -458,7 +473,7 @@ fn loft_of(section: Value) -> Value {
 fn surface_loft_contract_and_reply() {
     assert_keys(
         input_schema_for::<SurfaceLoftParams>(),
-        &["body_name", "body_names", "continuity", "crown", "name", "participants", "rail_fit", "rails", "sections"],
+        &["body_name", "body_names", "continuity", "crown", "faced", "name", "participants", "rail_fit", "rails", "sections", "stays_surface"],
     );
     let schema = input_schema_for::<SurfaceLoftParams>();
     let schema = schema.as_value();
@@ -545,4 +560,73 @@ fn surface_loft_checks_its_keys() {
     // A good call has nothing to warn about.
     let r = two_lines(ParamCheck::Warn).execute("surface.loft", &loft(json!({}))).unwrap_or_else(|e| panic!("{e}"));
     assert!(r.get("param_warnings").is_none(), "{r}");
+}
+
+/// #741: `surface.patch` describes its keys, keeps today's errors, and every form's reply fits
+/// its output schema: a patch of a sketch's regions, and a fitted patch on a loop of a body's
+/// edges with continuity and crown.
+#[test]
+fn surface_patch_contract_and_reply() {
+    assert_strict_keeps_todays_errors(&[
+        ("surface.patch", json!({"crown": 5})),
+        ("surface.patch", json!({"crown": "0.5"})),
+        ("surface.patch", json!({"crown": null})),
+        ("surface.patch", json!({"points": points(65)})),
+        ("surface.patch", json!({"points": [[1, 2]]})),
+        ("surface.patch", json!({"continuity": 5})),
+        ("surface.patch", json!({"continuity": "g9"})),
+        ("surface.patch", json!({"continuity": [{"edge": [1, 2]}]})),
+        ("surface.patch", json!({"continuity": {"all": "g9"}})),
+        ("surface.patch", json!({"profiles_3d": "x"})),
+        ("surface.patch", json!({"profiles_3d": []})),
+        ("surface.patch", json!({"profiles_3d": [1.5]})),
+        ("surface.patch", json!({"sketch": null})),
+        ("surface.patch", json!({"profiles": null})),
+        ("surface.patch", json!({"edges": vec![[0, 0, 0]; 10_001]})),
+    ]);
+    let schema = output_schema_for::<PatchResult>();
+    let schema = schema.as_value();
+    let check = |s: &mut Session, p: Value| {
+        let r = s.execute("surface.patch", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{r}");
+        r
+    };
+    let mut s = sheet(ParamCheck::Warn);
+    let r = check(&mut s, json!({"sketch": "S", "body_name": "Sheet2"}));
+    assert_eq!(r["crown"], json!(0.0), "{r}");
+    assert_eq!(r["continuity"], json!({}), "every edge g0: {r}");
+    check(&mut s, json!({"sketch": "S", "profiles": 0, "body_name": "Sheet3"}));
+    // A fitted patch on the saddle's rim: the crown comes back in the reply.
+    let z = |x: f64| 50.0 - (1600.0 - x * x).sqrt();
+    let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)]]);
+    let mut s = shell(ParamCheck::Warn);
+    let r = check(&mut s, json!({"edges": rim, "body": "Saddle", "body_name": "Lid", "crown": 0.5}));
+    assert_eq!(r["crown"], json!(0.5), "{r}");
+    assert_eq!(r["continuity"], json!({}), "every edge g0: {r}");
+}
+
+/// #741: keys of the wrong type that the patch handler ignores today (an `edges` that isn't a
+/// list, a `body` beside a sketch patch) are refused by the contract: in Warn the call still
+/// works, with a warning.
+#[test]
+fn surface_patch_checks_what_the_handler_ignores() {
+    for (p, key) in [(json!({"sketch": "S", "body_name": "P1", "edges": 5}), "edges"), (json!({"sketch": "S", "body_name": "P2", "body": 5}), "body")]
+    {
+        assert!(sheet(ParamCheck::Off).execute("surface.patch", &p).is_ok(), "{p} works today");
+        let warned = sheet(ParamCheck::Warn).execute("surface.patch", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
+        let error = sheet(ParamCheck::Strict).execute("surface.patch", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
+    }
+}
+
+/// A patch edge picked where the body has none names the point as a command writes it,
+/// `[x, y, z]`, not as the program's own record of it (`Vec3 { x: … }`).
+#[test]
+fn surface_patch_names_a_missed_edge_point_as_parameters_write_it() {
+    let p = json!({"edges": [[100.5, -100, 0.0001], [0, 0, 10], [10, 0, 10]], "body": "Box", "body_name": "Patch"});
+    let error = cube(ParamCheck::Off).execute("surface.patch", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("no edge at [100.5, -100, 0]"), "{error}");
+    assert!(!error.contains("Vec3"), "{error}");
 }

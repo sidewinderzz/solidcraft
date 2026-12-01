@@ -80,8 +80,7 @@ impl ImageExecutor for CpuExecutor {
 #[cfg(all(test, feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 impl ImageHost {
     pub(super) fn join_worker_for_test(&mut self) -> Result<()> {
-        self.0.shared.stop.store(true, Ordering::Release);
-        self.0.shared.wake.notify_all();
+        self.0.shared.stop_worker();
         let inner = Arc::get_mut(&mut self.0).ok_or_else(|| JobError::new(ErrorCode::Internal, "test must own its host"))?;
         if let Some(worker) = inner._worker.take() {
             worker.join().map_err(|_| JobError::new(ErrorCode::Internal, "test worker panicked"))?;
@@ -311,8 +310,7 @@ mod light_union_lease_tests {
         assert_eq!(job.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Completed);
         // Synchronize this test's completed worker before asserting final Arc release;
         // publication wakes waiters just before Running drops its temporary handle.
-        host.0.shared.stop.store(true, Ordering::Release);
-        host.0.shared.wake.notify_all();
+        host.0.shared.stop_worker();
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         let retained = job.0.request.raytrace.as_ref().unwrap();
         assert_eq!(
@@ -1709,6 +1707,19 @@ struct Shared {
     wake: Condvar,
 }
 
+impl Shared {
+    /// Tell the native worker to stop and wake it. The worker checks `stop` and starts waiting
+    /// while it holds the queue lock, so both happen under that lock: a wake sent between the
+    /// check and the wait would be lost, and the worker would wait for good (#14500).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_worker(&self) {
+        // A poisoned lock still hands back its guard; holding it is all that matters here.
+        let _queue = self.queue.lock();
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
+}
+
 struct Owner {
     executor: Option<Arc<dyn ImageExecutor>>,
     shared: Arc<Shared>,
@@ -1739,7 +1750,7 @@ impl Drop for Owner {
             terminal(&work.handle, JobError::new(ErrorCode::Cancelled, "render host closed"));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.shared.wake.notify_all();
+        self.shared.stop_worker();
         // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
     }
 }
@@ -1819,15 +1830,28 @@ impl ImageHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pool = if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT };
-            let shared = Self::shared_with_memory(pool, Some(super::host_memory::shared_native_memory()));
-            let worker_shared = shared.clone();
-            let worker = std::thread::Builder::new()
-                .name("solidcraft-render".into())
-                .spawn(move || native_worker(worker_shared))
-                .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start CPU image worker: {e}")))?;
-            Ok(Self(Arc::new(Owner { executor: None, shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
+            Self::native_cpu(super::host_memory::shared_native_memory())
         }
+    }
+
+    /// A native CPU host with its own RAM-admission ledger instead of the
+    /// process-wide one. Every host in a test process shares that ledger, so a
+    /// test that checks exact ledger totals needs one no other test can lease from.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn for_platform_with_own_memory_ledger() -> Result<Self> {
+        Self::native_cpu(Arc::new(super::host_memory::NativeMemoryPool::new()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_cpu(memory: Arc<super::host_memory::NativeMemoryPool>) -> Result<Self> {
+        let pool = if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT };
+        let shared = Self::shared_with_memory(pool, Some(memory));
+        let worker_shared = shared.clone();
+        let worker = std::thread::Builder::new()
+            .name("solidcraft-render".into())
+            .spawn(move || native_worker(worker_shared))
+            .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start CPU image worker: {e}")))?;
+        Ok(Self(Arc::new(Owner { executor: None, shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
     }
 
     /// Start an isolated bounded native worker. GPU discovery occurs before registration.
@@ -2157,6 +2181,8 @@ impl ImageHost {
             let budget = request.cpu_budget();
             budget.validate_execution()?;
             budget.validate_image(request.width, request.height, request.raytrace.as_ref().and_then(|o| o.progressive))?;
+            let defaults = super::RaytraceOptions::default();
+            budget.validate_camera_samples(request.width, request.height, request.raytrace.as_ref().unwrap_or(&defaults))?;
             descriptor.limits = budget.image_limits(request.raytrace.as_ref().is_some_and(|o| o.progressive.is_some()));
         }
         Ok(descriptor)
@@ -2473,9 +2499,13 @@ impl ImageHost {
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        // Background preparation/worker owns cancelled capture retirement.
-        // A racing cancellation may keep this bounded queue full until drain;
-        // completion must not destroy large request/source backing on the UI.
+        // Cooperative hosts have no background worker to reap cancelled work.
+        // Replacement may cancel queued jobs after preparing the new submission.
+        // Keep native retirement on the preparation caller/worker: completion
+        // must not destroy large request/source backing on the UI.
+        if self.0.kind == HostKind::Cooperative {
+            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
+        }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }
@@ -2840,8 +2870,7 @@ mod retained_request_tests {
                 assert_eq!(slot.0.capacity() as u64 * std::mem::size_of::<JobOptions>() as u64, expected);
             }
             assert_eq!(job.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Completed);
-            host.0.shared.stop.store(true, Ordering::Release);
-            host.0.shared.wake.notify_all();
+            host.0.shared.stop_worker();
             Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
             assert!(job.work_released());
             let frame = job.frame().unwrap().unwrap();
@@ -2910,8 +2939,7 @@ mod retained_request_tests {
         received.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         job.cancel().unwrap();
         assert_eq!(job.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
-        host.0.shared.stop.store(true, Ordering::Release);
-        host.0.shared.wake.notify_all();
+        host.0.shared.stop_worker();
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         assert!(job.work_released());
         assert!(job.frame().unwrap().is_none());
@@ -2944,8 +2972,7 @@ mod retained_request_tests {
         let presentation = super::super::presentation::Presentation { exposure_ev: 1.0, ..Default::default() };
         let derivative = host.submit_regrade(JobId { session: 903, serial: 2, generation: 2 }, &original, presentation).unwrap();
         assert_eq!(derivative.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Completed);
-        host.0.shared.stop.store(true, Ordering::Release);
-        host.0.shared.wake.notify_all();
+        host.0.shared.stop_worker();
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         let frame = derivative.frame().unwrap().unwrap();
         assert_eq!(frame.linear_exr().unwrap(), original_frame.linear_exr().unwrap());
@@ -3041,8 +3068,7 @@ mod retained_request_tests {
         assert_eq!(job.wait_timeout(std::time::Duration::from_secs(60)).unwrap().progress.phase, Phase::Completed);
         // Completion publication precedes the worker's last temporary handle release.
         // Join this test's worker before asserting exact lease ownership, as in the union test.
-        host.0.shared.stop.store(true, Ordering::Release);
-        host.0.shared.wake.notify_all();
+        host.0.shared.stop_worker();
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         let frame = job.frame().unwrap().unwrap();
         let held = job.clone();
@@ -3414,8 +3440,7 @@ mod surface_request_metadata_tests {
         let job = host.submit(id(40, 2), 1, scene, request).unwrap();
         assert_eq!(job.wait_timeout(Duration::from_secs(10)).unwrap().progress.phase, Phase::Completed);
         // Wait for this host's last temporary worker handle before exact lease checks.
-        host.0.shared.stop.store(true, Ordering::Release);
-        host.0.shared.wake.notify_all();
+        host.0.shared.stop_worker();
         Arc::get_mut(&mut host.0).unwrap()._worker.take().unwrap().join().unwrap();
         let frame = job.frame().unwrap().unwrap();
         let png_bytes = frame._reservation.bytes;

@@ -25,7 +25,9 @@
 //! share of the whole range, not to the integral so far, so the steps' errors together stay
 //! within the accuracy (the curve length; `plan/findings/curve.curve_p5--curve-length-global-error-moves-cases-2026-11-08.md`).
 
+use crate::error::mass::MassFailure;
 use crate::geom::tol::are_same;
+use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ};
 use crate::{Kernel, Result, SolidError};
 
@@ -36,6 +38,16 @@ const OP: &str = "mass::integrator";
 pub(crate) const OP_STEP_CONTROL: &str = "mass::integrator::step_control";
 /// The operation an ODE integration's `SM_ERR` names when the integrand is not finite.
 pub(crate) const OP_INTEGRAND: &str = "mass::integrator::integrand";
+
+/// The integration's step control failing ([`MassFailure::StepControl`], `SM_ERR`).
+fn step_control_failed() -> SolidError {
+    SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl)
+}
+
+/// The integrand not being finite ([`MassFailure::Integrand`], `SM_ERR`).
+fn integrand_failed() -> SolidError {
+    SolidError::mass(OP_INTEGRAND, MassFailure::Integrand)
+}
 /// A step's refusal of an accuracy below its error's rounding: its step control cannot
 /// meet it.
 const UNACHIEVABLE: &str = "unachievable accuracy";
@@ -225,15 +237,18 @@ impl OdeIntegrator {
                 },
             )
             .map_err(|e| match e {
-                SolidError::Upstream {
-                    operation: OP_STEP_CONTROL | OP_INTEGRAND,
-                    ..
-                } => e,
+                e if matches!(
+                    e.mass_failure(),
+                    Some(MassFailure::StepControl | MassFailure::Integrand)
+                ) =>
+                {
+                    e
+                }
                 // the step control cannot meet the accuracy (upstream: SM_ERR, as below)
                 SolidError::InvalidInput {
                     reason: UNACHIEVABLE,
                     ..
-                } => SolidError::sm_err(OP_STEP_CONTROL),
+                } => step_control_failed(),
                 e => SolidError::nurbs_routine(OP)(e),
             })?;
             if step.taken == h {
@@ -261,18 +276,18 @@ impl OdeIntegrator {
                         size = size.max(at(lower, i)?);
                     }
                     if *owed > options.accuracy * size {
-                        return Err(SolidError::sm_err(OP_STEP_CONTROL));
+                        return Err(step_control_failed());
                     }
                 }
                 initial.copy_from_slice(&y);
                 return Ok(counts);
             }
             if step.next.abs() <= options.minimum_step {
-                return Err(SolidError::sm_err(OP_STEP_CONTROL));
+                return Err(step_control_failed());
             }
             h = step.next;
         }
-        Err(SolidError::sm_err(OP_STEP_CONTROL))
+        Err(step_control_failed())
     }
 
     /// `RungeKutta5thOrderStep`; also applies the upstream in-place scale floor.
@@ -412,7 +427,7 @@ impl OdeIntegrator {
             errmax /= accuracy;
             if errmax <= 1.0 {
                 let next = if errmax > 1.89e-4 {
-                    0.9 * h * errmax.powf(-0.2)
+                    0.9 * h * det::powf(errmax, -0.2)
                 } else {
                     5.0 * h
                 };
@@ -422,17 +437,17 @@ impl OdeIntegrator {
                     next,
                 });
             }
-            let htemp = 0.9 * h * errmax.powf(-0.25);
+            let htemp = 0.9 * h * det::powf(errmax, -0.25);
             h = if h >= 0.0 {
                 htemp.max(0.1 * h)
             } else {
                 htemp.min(0.1 * h)
             };
             if !h.is_finite() || are_same(x + h, x) {
-                return Err(SolidError::sm_err(OP_STEP_CONTROL));
+                return Err(step_control_failed());
             }
         }
-        Err(SolidError::sm_err(OP_STEP_CONTROL))
+        Err(step_control_failed())
     }
 }
 
@@ -455,7 +470,7 @@ fn finite(values: &[f64]) -> Result<()> {
     if values.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {
-        Err(SolidError::sm_err(OP_INTEGRAND))
+        Err(integrand_failed())
     }
 }
 fn validate_scale(scale: &[f64]) -> Result<()> {
@@ -765,7 +780,7 @@ fn quadrature_estimate(h: f64, samples: [f64; 6]) -> Result<f64> {
     if error.is_finite() {
         Ok(error)
     } else {
-        Err(SolidError::sm_err(OP_INTEGRAND))
+        Err(integrand_failed())
     }
 }
 
@@ -1145,12 +1160,10 @@ mod tests {
         });
         assert!(
             matches!(
-                nan,
-                Err(SolidError::Upstream {
-                    operation: OP_INTEGRAND,
-                    code: crate::error::SM_ERR,
-                    ..
-                })
+                &nan,
+                Err(e) if e.operation() == OP_INTEGRAND
+                    && e.sm_status() == Some(crate::error::SM_ERR)
+                    && e.mass_failure() == Some(&MassFailure::Integrand)
             ),
             "{nan:?}"
         );
@@ -1158,18 +1171,16 @@ mod tests {
         let tight =
             OdeIntegrator::default().integrate(&mut y, 0.0, 1.0, options(1e-300), |x, _, d| {
                 if let Some(d) = d.first_mut() {
-                    *d = (10.0 * x).sin();
+                    *d = det::sin(10.0 * x);
                 }
                 Ok(())
             });
         assert!(
             matches!(
-                tight,
-                Err(SolidError::Upstream {
-                    operation: OP_STEP_CONTROL,
-                    code: crate::error::SM_ERR,
-                    ..
-                })
+                &tight,
+                Err(e) if e.operation() == OP_STEP_CONTROL
+                    && e.sm_status() == Some(crate::error::SM_ERR)
+                    && e.mass_failure() == Some(&MassFailure::StepControl)
             ),
             "{tight:?}"
         );
@@ -1193,11 +1204,15 @@ mod tests {
             let d: f64 = DIVIDED_DIFFERENCE_5
                 .iter()
                 .zip(nodes)
-                .map(|(w, c): (&f64, f64)| w * c.powi(power))
+                .map(|(w, c): (&f64, f64)| w * det::powi(c, power))
                 .sum();
             let want = if power == 5 { 1.0 } else { 0.0 };
             assert!((d - want).abs() < 1e-9, "s^{power}: {d}");
-            let q = weighted(QUADRATURE_ERROR_WEIGHTS, 1.0, nodes.map(|c| c.powi(power)));
+            let q = weighted(
+                QUADRATURE_ERROR_WEIGHTS,
+                1.0,
+                nodes.map(|c| det::powi(c, power)),
+            );
             assert!(
                 (q - want * FIFTH_ORDER_ERROR_ON_S5).abs() < 1e-12,
                 "s^{power}: {q}"
@@ -1206,7 +1221,7 @@ mod tests {
         let miss: f64 = fifth
             .iter()
             .zip(nodes)
-            .map(|(w, c): (&f64, f64)| w * c.powi(5))
+            .map(|(w, c): (&f64, f64)| w * det::powi(c, 5))
             .sum::<f64>()
             - 1.0 / 6.0;
         assert!((miss - FIFTH_ORDER_ERROR_ON_S5).abs() < 1e-15, "{miss}");
@@ -1222,7 +1237,7 @@ mod tests {
             EMBEDDED_ERROR_WEIGHTS
                 .iter()
                 .zip(nodes)
-                .map(|(w, c): (&f64, f64)| w * c.powi(power))
+                .map(|(w, c): (&f64, f64)| w * det::powi(c, power))
                 .sum()
         };
         let a = -on(5) / on(4);
@@ -1244,7 +1259,7 @@ mod tests {
                         rate: None,
                     },
                     |t, _, dy| {
-                        dy[0] = t.powi(5) + a * t.powi(4);
+                        dy[0] = det::powi(t, 5) + a * det::powi(t, 4);
                         Ok(())
                     },
                 )
@@ -1312,7 +1327,7 @@ mod tests {
                         rate: Some(0.2),
                     },
                     |t, _, dy| {
-                        dy[0] = t.powi(4);
+                        dy[0] = det::powi(t, 4);
                         Ok(())
                     },
                 )
@@ -1336,16 +1351,16 @@ mod tests {
         type Case = (fn(f64) -> f64, f64, f64, f64);
         let cases: [Case; 3] = [
             // e^t on [0, 4]: e^4 - 1
-            (f64::exp, 0.0, 4.0, 4.0_f64.exp() - 1.0),
+            (det::exp, 0.0, 4.0, det::exp(4.0_f64) - 1.0),
             // Runge's 1 / (1 + 25 t^2) on [-1, 1]: 2/5 atan 5
             (
                 |t| 1.0 / (1.0 + 25.0 * t * t),
                 -1.0,
                 1.0,
-                0.4 * 5.0_f64.atan(),
+                0.4 * det::atan(5.0_f64),
             ),
             // 2 + sin 20t on [0, pi]: 2 pi (the sine's ten periods cancel)
-            (|t| 2.0 + (20.0 * t).sin(), 0.0, PI, 2.0 * PI),
+            (|t| 2.0 + det::sin(20.0 * t), 0.0, PI, 2.0 * PI),
         ];
         for (g, a, b, exact) in cases {
             let rate = exact / (b - a);

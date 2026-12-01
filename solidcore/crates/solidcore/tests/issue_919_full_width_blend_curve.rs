@@ -23,6 +23,7 @@
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_section::section::GN_DEFAULT_THUMBWEIGHT;
 use solidcore::error::{SM_ERR, SM_ERR_INVALID_INPUT};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::create_cylinder;
 use solidcore::surface::surface::SurfaceKind;
@@ -48,7 +49,7 @@ fn blended(radius: f64, continuity: u32) -> (Result<(), SolidError>, Brep) {
             let c = edge::curve(&b, e).unwrap().unwrap();
             let ivl = edge::interval(&b, e).unwrap();
             let p = c.evaluate_point(&k, ivl.min()).unwrap();
-            (p.z - H).abs() < 1e-6 && (p.x.hypot(p.y) - R).abs() < 1e-6
+            (p.z - H).abs() < 1e-6 && (det::hypot(p.x, p.y) - R).abs() < 1e-6
         })
         .unwrap();
     let result = fillet_edges(
@@ -84,7 +85,11 @@ fn kinds(b: &Brep) -> Vec<&'static str> {
 fn issue_919_full_width_g2_round_is_refused() {
     let (result, b) = blended(R, 2);
     assert!(
-        matches!(result, Err(SolidError::Upstream { code, .. }) if code == SM_ERR),
+        result
+            .as_ref()
+            .err()
+            .and_then(solidcore::error::upstream_status)
+            == Some(SM_ERR),
         "{result:?}"
     );
     // the cylinder as it was: its wall and two caps
@@ -96,7 +101,7 @@ fn issue_919_a_g1_round_is_not_a_gn_section() {
     for radius in [R, 9.99] {
         let (result, b) = blended(radius, 1);
         assert!(
-            matches!(result, Err(SolidError::Upstream { code, .. }) if code == SM_ERR_INVALID_INPUT),
+            matches!(&result, Err(e) if solidcore::error::upstream_status(e) == Some(SM_ERR_INVALID_INPUT)),
             "r {radius}: {result:?}"
         );
         assert_eq!(kinds(&b), ["cylinder", "plane", "plane"], "r {radius}");

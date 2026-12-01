@@ -421,6 +421,23 @@ fn queue_is_bounded_and_cancelled_entries_release_their_reservations() {
 }
 
 #[test]
+fn prepared_replacement_reaps_cancelled_cooperative_queue() {
+    let host = CpuHost::cooperative();
+    let a = host.submit(id(1, 1), 100, empty(), request()).unwrap();
+    let b = host.submit(id(1, 2), 200, empty(), request()).unwrap();
+    let prepared = host.prepare_submission(empty(), request(), JobOptions::default(), None, CancelToken::default()).unwrap();
+    // The replacement is captured before the old jobs are cancelled.
+    assert_eq!(a.cancel().unwrap().progress.phase, Phase::Cancelled);
+    assert_eq!(b.cancel().unwrap().progress.phase, Phase::Cancelled);
+    let c = host.submit_prepared(id(1, 3), 300, prepared).unwrap();
+    assert!(a.work_released());
+    assert!(b.work_released());
+    drain(&host);
+    assert_eq!(c.status().unwrap().progress.phase, Phase::Completed);
+    assert!(c.frame().unwrap().is_some());
+}
+
+#[test]
 fn cancellation_while_encoding_cannot_publish_a_late_frame() {
     let host = CpuHost::cooperative();
     let job = host.submit(id(1, 1), 8, empty(), request()).unwrap();
@@ -2625,6 +2642,42 @@ fn actual_cpu_texture_worker_releases_sources_after_completion_or_cancel_while_s
         drop(job);
         assert_eq!(host.admitted_bytes(), 0);
     }
+}
+
+// The native worker checks `stop` and starts waiting while it holds the queue lock. A stop sent
+// in between must still wake it, else joining the worker waits for good (#14500).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stop_sent_while_the_worker_is_about_to_wait_still_wakes_it() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    let shared = ImageHost::shared(MEMORY_LIMIT);
+    let (checked, on_checked) = sync_channel(1);
+    let (stopped, on_stopped) = sync_channel(1);
+    let worker = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            // Hold the lock between the check and the wait, as native_worker does.
+            let queue = shared.queue.lock().unwrap();
+            assert!(!shared.stop.load(Ordering::Acquire));
+            checked.send(()).unwrap();
+            // A stop that takes the lock cannot finish here; one that doesn't finishes now.
+            let _ = on_stopped.recv_timeout(Duration::from_millis(500));
+            // One wait, without checking `stop` again, as native_worker's wait.
+            let (_queue, waited) = shared.wake.wait_timeout(queue, Duration::from_secs(10)).unwrap();
+            !waited.timed_out()
+        })
+    };
+    on_checked.recv().unwrap();
+    let stopper = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            shared.stop_worker();
+            let _ = stopped.send(());
+        })
+    };
+    assert!(worker.join().unwrap(), "the worker missed the stop and waited until its timeout");
+    stopper.join().unwrap();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
