@@ -194,6 +194,7 @@ fn sample_scene(rows: u32, columns: u32) -> ProductScene {
             surface: Some(OpaqueSurface::new(Vec3::new(0.8, 0.4, 0.2), 0.1, 0.35, 1.5).unwrap()),
             transmission: None,
             faces: Vec::new(),
+            wood: None,
         }],
         bounds,
     }
@@ -283,7 +284,7 @@ fn prepared_scene_cache_key_hit_miss_eviction_and_clear() {
     assert_ne!(key_a, key_glass);
 
     let mut faced = base.clone();
-    faced.meshes[0].faces.push(FaceAppearance { face: 0, color: [10, 20, 30], opacity: 1.0, surface: None, transmission: None });
+    faced.meshes[0].faces.push(FaceAppearance { face: 0, color: [10, 20, 30], opacity: 1.0, surface: None, transmission: None, wood: None });
     assert_ne!(key_a, PreparedKey::from_scene(&faced, origin, false, &cancel).unwrap());
 
     let cancelled = CancelToken::default();

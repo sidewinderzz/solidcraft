@@ -216,6 +216,8 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
+            wood: None,
+            face_woods: Vec::new(),
             values: None,
         });
     }

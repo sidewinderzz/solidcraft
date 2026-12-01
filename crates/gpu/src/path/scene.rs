@@ -167,6 +167,20 @@ fn hash_option_surface(hasher: &mut Sha256, surface: Option<OpaqueSurface>) {
     }
 }
 
+/// Feeds a body's or face's wood grain (its shader record) into a scene key: a change to the
+/// grain draws differently, so it must not reuse a prepared scene.
+fn hash_option_wood(hasher: &mut Sha256, wood: Option<&solidcraft_viewport::wood::WoodShade>) {
+    match wood {
+        None => hasher.update([0u8]),
+        Some(w) => {
+            hasher.update([1u8]);
+            for v in w.texels().iter().flatten() {
+                hasher.update(v.to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
 fn hash_option_transmission(hasher: &mut Sha256, transmission: Option<Transmission>) {
     match transmission {
         None => hasher.update([0u8]),
@@ -291,6 +305,7 @@ impl PreparedKey {
             hasher.update(body.opacity.to_bits().to_le_bytes());
             hash_option_surface(&mut hasher, body.surface);
             hash_option_transmission(&mut hasher, body.transmission);
+            hash_option_wood(&mut hasher, body.wood.as_ref());
             hasher.update((body.faces.len() as u64).to_le_bytes());
             for (index, face) in body.faces.iter().enumerate() {
                 if index.is_multiple_of(1024) {
@@ -301,6 +316,7 @@ impl PreparedKey {
                 hasher.update(face.opacity.to_bits().to_le_bytes());
                 hash_option_surface(&mut hasher, face.surface);
                 hash_option_transmission(&mut hasher, face.transmission);
+                hash_option_wood(&mut hasher, face.wood.as_deref());
             }
             let mesh = &body.mesh;
             hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;

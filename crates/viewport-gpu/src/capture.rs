@@ -582,13 +582,18 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
 /// written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
+    // Wooden bodies need entries of their own too: each carries its own grain frame.
+    let wooded = scene.meshes.iter().any(|m| m.wood.is_some() || !m.face_woods.is_empty());
+    let own_entries = by_part || wooded;
     // Per body, its colours' stable entries (by part), and the stable palette they make.
     let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>), PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch)> = Vec::new();
     // The finishes the stable entries carry.
     let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
-    if by_part {
+    // Per body, its wooden faces' entries: (face or `None` for the body's own wood, entry).
+    let mut wood_entries: Vec<Vec<(Option<u32>, PaletteIndex)>> = Vec::new();
+    if own_entries {
         for m in &scene.meshes {
             let mut map = HashMap::new();
             for (rgba, finish) in slots(m) {
@@ -604,12 +609,34 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                 }
                 map.insert(key, i);
             }
+            // A wooden face takes an entry of its own (its colour may match a plain face's).
+            let mut woods = Vec::new();
+            for f in m.wood.iter().map(|_| None).chain(m.face_woods.iter().map(|(f, _)| Some(*f))) {
+                let c = f.and_then(|f| m.face_colors.iter().find(|(i, _, _)| *i == f).map(|(_, c, _)| *c)).unwrap_or(m.color);
+                let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
+                stable.push(palette_colour(m, c));
+                hatches.push((i, m.hatch));
+                woods.push((f, i));
+            }
             own.push(map);
+            wood_entries.push(woods);
         }
     }
     let mut palette = Palette::with_stable(stable);
-    for (i, h) in hatches {
-        palette.set_hatch(i, h);
+    if by_part {
+        for (i, h) in hatches {
+            palette.set_hatch(i, h);
+        }
+    }
+    for (m, woods) in scene.meshes.iter().zip(&wood_entries) {
+        for (f, entry) in woods {
+            let shade = match f {
+                None => m.wood.as_ref(),
+                Some(f) => m.face_woods.iter().find(|(i, _)| i == f).map(|(_, w)| w),
+            };
+            let record = shade.and_then(|w| palette.add_wood(w));
+            palette.set_wood(*entry, record);
+        }
     }
     for (i, surface) in finishes {
         palette.set_material(i, Material::of(surface));
@@ -623,11 +650,17 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
-            let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let face = mesh.tri_face.get(ti).copied();
+            let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key));
-            let col = match own.get(mi).and_then(|o| o.get(&key)) {
-                Some(i) => *i,
+            // The wooden face's (or body's) own entry, if it has wood.
+            let wood = m.wood_at(face).and_then(|_| {
+                let key = face.filter(|f| m.face_woods.iter().any(|(i, _)| i == f));
+                wood_entries.get(mi).and_then(|w| w.iter().find(|(f, _)| *f == key)).map(|(_, i)| *i)
+            });
+            let col = match wood.or_else(|| own.get(mi).and_then(|o| o.get(&key)).copied()) {
+                Some(i) => i,
                 None => match finish {
                     None => sc.color(rgba),
                     Some(surface) => match finished.get(&key) {
@@ -841,6 +874,8 @@ mod tests {
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
+            wood: None,
+            face_woods: Vec::new(),
             values: None,
         };
         let geometry = |opacity: f32| scene_geometry(&Scene { meshes: vec![mesh(opacity)], ..Default::default() });
@@ -1285,6 +1320,8 @@ mod tests {
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
+            wood: None,
+            face_woods: Vec::new(),
             values: None,
         };
         let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() });

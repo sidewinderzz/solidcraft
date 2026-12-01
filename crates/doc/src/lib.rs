@@ -183,6 +183,7 @@ pub mod weld_stud;
 pub mod weld_surfacing;
 pub mod weld_tack;
 pub mod weld_tolerance;
+pub mod wood_grain;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;

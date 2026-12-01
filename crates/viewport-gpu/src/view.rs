@@ -77,7 +77,7 @@ pub struct PaletteIndex(pub u32);
 /// How many palette entries fit on one texel row: the shader reads `x = i & 2047`,
 /// `y = i >> 11`. A power of two keeps the lookup a shift and a mask.
 pub const PALETTE_WIDTH: u32 = 2048;
-/// Most palette entries a scene may carry (2048 × 512): the palette is an `Rg32Uint` texture
+/// Most palette entries a scene may carry (2048 × 512): the palette is an `Rgba32Uint` texture
 /// (`downlevel_defaults`/WebGL2 have no storage buffers in the vertex stage).
 pub const MAX_PALETTE: usize = 1 << 20;
 /// Set in a placement's palette index word (never a real index: [`MAX_PALETTE`] is far below
@@ -105,6 +105,12 @@ pub struct Palette {
     /// Per entry, the slot of the motion its body is drawn moved by ([`Motions`]); entries past
     /// its end have none ([`UNMOVED_SLOT`]).
     motions: Vec<u32>,
+    /// Per entry, the first entry of the wood record it is shaded with ([`Palette::set_wood`]),
+    /// 0 for none (empty: none for every entry). The texel's third word.
+    woods: Vec<u32>,
+    /// Per entry, `Some` for a wood record's own entries ([`Palette::add_wood`]): the raw bits of
+    /// its texel's second word, in place of the hatch and motion (empty: no records).
+    raw: Vec<Option<u32>>,
     /// PBR materials by palette index ([`Material`]); entries past its end, or with no
     /// material, are not PBR. Only the product preview has any.
     materials: Vec<Material>,
@@ -162,7 +168,7 @@ impl Material {
 impl Palette {
     /// A palette whose entries are all stable (the model scene's body/face slots).
     pub fn with_stable(entries: Vec<[u8; 4]>) -> Palette {
-        Palette { stable_len: entries.len(), entries, lookup: Default::default(), hatches: Vec::new(), motions: Vec::new(), materials: Vec::new() }
+        Palette { stable_len: entries.len(), entries, lookup: Default::default(), hatches: Vec::new(), motions: Vec::new(), woods: Vec::new(), raw: Vec::new(), materials: Vec::new() }
     }
 
     /// This palette with each entry's motion slot by index (entries past `motions` have none).
@@ -342,12 +348,57 @@ impl Palette {
         self.hatches.get(i.0 as usize).and_then(|h| h.checked_sub(1)).map(solidcraft_viewport::hatch::Hatch)
     }
 
-    /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
-    /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
-    fn texel(&self, i: usize) -> [u32; 2] {
+    /// Add a body's wood: its record (`solidcraft_viewport::wood::TEXELS` `vec4`s of `f32`
+    /// bits, two texels each) as entries of their own, after the others and never interned.
+    /// Returns the record's first entry, for [`Palette::set_wood`]; `None` when the palette is
+    /// full or the record would start at entry 2^16 or later (the shader tells a wood record from
+    /// a PBR finish by bit 24 of the entry's second word, so the record's index stays below it).
+    pub fn add_wood(&mut self, shade: &solidcraft_viewport::wood::WoodShade) -> Option<PaletteIndex> {
+        let words: Vec<u32> = shade.texels().iter().flatten().map(|v| v.to_bits()).collect();
+        if self.entries.len() + words.len() / 2 >= MAX_PALETTE {
+            return None;
+        }
+        let first = u32::try_from(self.entries.len()).ok().filter(|i| *i > 0 && *i < 1 << 16)?;
+        self.raw.resize(self.entries.len(), None);
+        for pair in words.chunks(2) {
+            let (a, b) = (pair.first().copied().unwrap_or(0), pair.get(1).copied().unwrap_or(0));
+            self.entries.push(a.to_le_bytes());
+            self.raw.push(Some(b));
+        }
+        Some(PaletteIndex(first))
+    }
+
+    /// Shade entry `i` (a body's colour) with the wood record at `record` ([`Palette::add_wood`]),
+    /// or plain again with `None`.
+    pub fn set_wood(&mut self, i: PaletteIndex, record: Option<PaletteIndex>) -> bool {
+        let at = i.0 as usize;
+        if at >= self.entries.len() || self.raw.get(at).is_some_and(Option::is_some) {
+            return false;
+        }
+        if self.woods.len() <= at {
+            self.woods.resize(at + 1, 0);
+        }
+        match self.woods.get_mut(at) {
+            Some(slot) => {
+                *slot = record.map_or(0, |r| r.0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Entry `i` as the shader's `Rgba32Uint` texel: the rgba bytes packed little-endian, then
+    /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it, then the
+    /// first entry of its wood record (0: none) ([`Palette::set_wood`]). A wood record's own
+    /// entries hold its raw bits in the first two words ([`Palette::add_wood`]).
+    fn texel(&self, i: usize) -> [u32; 4] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
+        if let Some(Some(bits)) = self.raw.get(i) {
+            return [colour, *bits, 0, 0];
+        }
         let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8)]
+        let wood = self.woods.get(i).copied().unwrap_or(0);
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8), wood, 0]
     }
 }
 
@@ -2346,7 +2397,7 @@ fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch
     (!parts.is_empty()).then_some(Batch { parts, chunk })
 }
 
-/// A scene's palette on the GPU: an `Rg32Uint` texture (colour, hatch), [`PALETTE_WIDTH`]
+/// A scene's palette on the GPU: an `Rgba32Uint` texture (colour, hatch and motion, wood), [`PALETTE_WIDTH`]
 /// entries to a row.
 #[derive(Clone)]
 struct PaletteGpu {
@@ -2361,7 +2412,7 @@ struct PaletteGpu {
 }
 
 /// Bytes of one palette texel.
-const PALETTE_TEXEL: u32 = 8;
+const PALETTE_TEXEL: u32 = 16;
 
 /// The material texture for `rows` palette rows of materials (`MATERIAL_TEXEL_ROWS` texel rows each).
 fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
@@ -2428,7 +2479,7 @@ fn palette_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rg32Uint,
+        format: wgpu::TextureFormat::Rgba32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
@@ -3814,7 +3865,7 @@ fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu
     })
 }
 
-pub const SHADER: &str = include_str!("../shaders/viewport.wgsl");
+pub const SHADER: &str = concat!(include_str!("../shaders/viewport.wgsl"), "\n", include_str!("../../viewport/src/wood.wgsl"));
 
 /// The layout of group 0 (the uniform, a palette and its materials, the studio, the motions)
 /// with the studio and the motion table every group-0 bind group carries.
@@ -4049,10 +4100,11 @@ impl Renderer {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                // The palette: a texture (not a storage buffer), so WebGL2 can draw it.
+                // The palette: a texture (not a storage buffer), so WebGL2 can draw it. The
+                // fragments read wood records from it too.
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Uint,
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -7704,11 +7756,18 @@ mod tests {
             fragment = false;
             rest = &rest[end + 1..];
         }
+        // Where `body` calls `name`: a whole word, so `sky_lit(` is no call of `lit`.
+        let calls_of = |body: &str, name: &str| -> Vec<usize> {
+            body.match_indices(&format!("{name}("))
+                .map(|(i, _)| i)
+                .filter(|&i| !body[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+                .collect()
+        };
         // Helpers that take derivatives (directly or through another helper).
         let mut uses: Vec<String> = Vec::new();
         for _ in 0..8 {
             for (n, body, _) in &fns {
-                if !uses.contains(n) && (derivs.iter().any(|d| body.contains(d)) || uses.iter().any(|u| body.contains(&format!("{u}(")))) {
+                if !uses.contains(n) && (derivs.iter().any(|d| body.contains(d)) || uses.iter().any(|u| !calls_of(body, u).is_empty())) {
                     uses.push(n.clone());
                 }
             }
@@ -7716,9 +7775,8 @@ mod tests {
         for (n, body, frag) in &fns {
             let calls: Vec<usize> = derivs
                 .iter()
-                .map(|d| d.to_string())
-                .chain(uses.iter().map(|u| format!("{u}(")))
-                .flat_map(|c| body.match_indices(&c).map(|(i, _)| i).collect::<Vec<_>>())
+                .flat_map(|d| body.match_indices(d).map(|(i, _)| i).collect::<Vec<_>>())
+                .chain(uses.iter().flat_map(|u| calls_of(body, u)))
                 .collect();
             if calls.is_empty() {
                 continue;

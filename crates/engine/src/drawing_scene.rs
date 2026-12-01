@@ -2459,7 +2459,7 @@ fn dpi_now(s: &Session) -> Option<f64> {
 struct Looks(Option<Vec<(u64, Look)>>);
 
 /// A body's colours in a picture, as [`ProductScene`] gives them.
-type Look = ([u8; 3], f64, Option<OpaqueSurface>, Option<Transmission>, Vec<FaceAppearance>);
+type Look = ([u8; 3], f64, Option<OpaqueSurface>, Option<Transmission>, Vec<FaceAppearance>, Option<solidcraft_viewport::wood::WoodShade>);
 
 impl PartialEq for Looks {
     fn eq(&self, other: &Looks) -> bool {
@@ -2474,8 +2474,8 @@ impl Looks {
         let look = |(body, mesh): (&solidcraft_doc::ModelBody, &solidcraft_render::ProductMesh)| {
             // Every field named, so a field the renderer gains stops the build here, to be decided: the
             // name never changes pixels, and the geometry key stands for the mesh.
-            let solidcraft_render::ProductMesh { name: _, mesh: _, color, opacity, surface, transmission, faces } = mesh;
-            Some((body.geometry_key()?, (*color, *opacity, *surface, *transmission, faces.clone())))
+            let solidcraft_render::ProductMesh { name: _, mesh: _, color, opacity, surface, transmission, faces, wood } = mesh;
+            Some((body.geometry_key()?, (*color, *opacity, *surface, *transmission, faces.clone(), *wood)))
         };
         Looks(state.bodies.iter().zip(&scene.meshes).map(look).collect())
     }
