@@ -134,3 +134,41 @@ fn the_gpu_wood_matches_the_cpu_wood() {
         assert!(off * 200 <= points.len(), "{}: {off} of {} points differ by more than 2/255", species.id, points.len());
     }
 }
+
+/// A wooden body in a headless viewport picture shows its grain, not one flat colour: the
+/// palette names the body's wood record and the fragments read it (on this machine's GPU,
+/// skipped without one).
+#[test]
+fn a_wooden_body_draws_its_grain_in_the_viewport() {
+    use crate::capture::Capturer;
+    use solidcore_tess::Mesh;
+    use solidcraft_viewport::{Camera, Rgb, Scene, SceneMesh};
+    use std::sync::Arc;
+    let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+        crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+        return;
+    };
+    // A 120 mm square facing the camera (-Y), as the capture tests' sheets do.
+    let p = vec![Vec3::new(-60.0, 0.0, -60.0), Vec3::new(60.0, 0.0, -60.0), Vec3::new(60.0, 0.0, 60.0), Vec3::new(-60.0, 0.0, 60.0)];
+    let t = vec![[0, 1, 2], [0, 2, 3]];
+    let mesh = Arc::new(Mesh { positions: p.clone(), normals: vec![Vec3::new(0.0, -1.0, 0.0); 4], triangles: t.clone(), tri_face: vec![0, 0], ..Default::default() });
+    let mut look = wood::species_look("oak-honey").unwrap();
+    look.seed = 0x51_7cc1;
+    let shade = WoodShade { look, to_grain: wood::frame_for_mesh(&p, &t, Frame::default()).unwrap() };
+    let cam = Camera { distance: 140.0, yaw: 0.0, pitch: 0.0, ..Camera::default() };
+    let size = 96u32;
+    let spread = |wood: Option<WoodShade>| {
+        let mut body = SceneMesh::solid(Arc::clone(&mesh), Rgb(188, 142, 84));
+        body.wood = wood;
+        let rgba = capturer.rgba(&Scene { meshes: vec![body], ..Default::default() }, &cam, size, size).unwrap();
+        // The middle half of the picture: the body, away from its edges.
+        let lum: Vec<f64> = (size / 4..3 * size / 4)
+            .flat_map(|y| (size / 4..3 * size / 4).map(move |x| ((y * size + x) * 4) as usize))
+            .filter_map(|i| rgba.get(i..i + 3).map(|c| 0.3 * f64::from(c[0]) + 0.59 * f64::from(c[1]) + 0.11 * f64::from(c[2])))
+            .collect();
+        let mean = lum.iter().sum::<f64>() / lum.len() as f64;
+        (lum.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / lum.len() as f64).sqrt()
+    };
+    let (plain, grained) = (spread(None), spread(Some(shade)));
+    assert!(grained > plain + 3.0, "the grain shows: spread {grained:.2} against {plain:.2} for the plain body");
+}
