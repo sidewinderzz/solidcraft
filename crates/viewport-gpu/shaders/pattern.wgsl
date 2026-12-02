@@ -161,7 +161,7 @@ fn pattern_surface(slot: u32, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, n0: ve
         // Grooves sit in their own shade, and a low light from the side picks the relief out
         // without changing the face's overall tone.
         let l = normalize(back * 0.35 + vec3<f32>(-0.55, 0.35, 0.55));
-        let shade = mix(0.8, 1.03, clamp(h0 * 1.4, 0.0, 1.0)) * clamp(1.0 + (dot(s.n, l) - dot(n0, l)), 0.6, 1.4);
+        let shade = mix(0.82, 1.08, clamp(h0 * 1.4, 0.0, 1.0)) * clamp(1.0 + (dot(s.n, l) - dot(n0, l)), 0.6, 1.4);
         s.c = vec4<f32>(clamp(s.c.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0)), s.c.a);
     }
     return s;

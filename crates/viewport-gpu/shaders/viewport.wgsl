@@ -633,7 +633,7 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, s: Patterned) -
         // An opaque face, with its material finish where the viewport shows them. A face with
         // a procedural appearance keeps the plain lighting, by the normal its relief leaves:
         // the finish is for plain colours.
-        c = lit_shaded(i, occlusion(i), s.c, s.slot == 0u, s.n);
+        c = lit_shaded(i, occlusion(i), s.c, s.slot == 0u, s.n, s.rough);
     }
     // Silhouettes (styles with edges): where a curved surface turns away from the eye, a line
     // about 1.5 px wide, on the visible surface only (depth-correct).
@@ -944,7 +944,7 @@ fn hover_color(i: TOut, s: Patterned) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
     // An opaque body keeps its finish under the hover; a faded or see-through one stays plain,
     // and one with a procedural appearance keeps its pattern.
-    return lit_shaded(i, 1.0, vec4<f32>(s.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99 && s.slot == 0u, s.n);
+    return lit_shaded(i, 1.0, vec4<f32>(s.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99 && s.slot == 0u, s.n, select(-1.0, s.rough, i.c.a > 0.99));
 }
 
 /// A hovered body or face, lit over the model in a lifted colour.
@@ -1030,6 +1030,8 @@ struct Patterned {
     c: vec4<f32>,
     n: vec3<f32>,
     slot: u32,
+    /// The pattern's roughness here (below 0: no pattern).
+    rough: f32,
 }
 
 /// The fragment's surface. The one place a procedural appearance enters the viewport: a new one
@@ -1040,18 +1042,18 @@ fn patterned(i: TOut) -> Patterned {
     let dx = dpdx(i.wp);
     let dy = dpdy(i.wp);
     let slot = procedure_slot(i.h);
-    if (slot == 0u) { return Patterned(i.c, i.n, 0u); }
+    if (slot == 0u) { return Patterned(i.c, i.n, 0u, -1.0); }
     let id = u32(procedure_texel(slot, 0u).x);
     if (id == 2u) {
         // A zero normal marks flat colour: the pattern's colour alone.
         if (length(i.n) < 0.5) {
             let c = pat_color(slot, pat_point(slot, i.wp), max(length(pat_step(slot, dx)), length(pat_step(slot, dy))));
-            return Patterned(vec4<f32>(c.rgb, i.c.a), i.n, slot);
+            return Patterned(vec4<f32>(c.rgb, i.c.a), i.n, slot, c.a);
         }
         let s = pattern_surface(slot, i.wp, dx, dy, normalize(i.n), normalize(u.back.xyz));
-        return Patterned(vec4<f32>(s.c.rgb, i.c.a), s.n, slot);
+        return Patterned(vec4<f32>(s.c.rgb, i.c.a), s.n, slot, s.c.a);
     }
-    return Patterned(i.c, i.n, 0u);
+    return Patterned(i.c, i.n, 0u, -1.0);
 }
 
 /// sRGB to linear light, exact, with the straight segment near black.
@@ -1282,6 +1284,11 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let pbr = ((i.h >> 24u) & 1u) != 0u;
     let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
     let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    return finished_as(i, n, visibility, base, metallic, satin);
+}
+
+/// [`finished`] with the finish given: how metallic the surface is and its roughness.
+fn finished_as(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>, metallic: f32, satin: f32) -> vec4<f32> {
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
@@ -1324,12 +1331,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
 /// hover amount, or in the selection colour, from the model's own plan triangles. `finish`: an
 /// opaque face, which takes its material finish (`finished`) where the viewport shows them.
 fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f32> {
-    return lit_shaded(i, visibility, base, finish, i.n);
+    return lit_shaded(i, visibility, base, finish, i.n, -1.0);
 }
 
 /// [`lit_color`] by the normal `n_in`: the face's own, or the one a procedural appearance's
 /// relief leaves.
-fn lit_shaded(i: TOut, visibility: f32, base: vec4<f32>, finish: bool, n_in: vec3<f32>) -> vec4<f32> {
+fn lit_shaded(i: TOut, visibility: f32, base: vec4<f32>, finish: bool, n_in: vec3<f32>, rough: f32) -> vec4<f32> {
     // A zero normal marks flat colour (selection fills, translucent planes).
     if (length(i.n) < 0.5) {
         return out_color(base);
@@ -1353,6 +1360,10 @@ fn lit_shaded(i: TOut, visibility: f32, base: vec4<f32>, finish: bool, n_in: vec
         }
         let encoded=select(mapped*12.92,1.055*pow(mapped,vec3<f32>(1.0/2.4))-vec3<f32>(0.055),mapped>vec3<f32>(0.0031308));
         return vec4<f32>(encoded,base.a);
+    }
+    // A procedural appearance is its own finish: a dielectric of the roughness it has here.
+    if (rough >= 0.0 && finishes()) {
+        return finished_as(i, n, visibility, base, 0.0, rough);
     }
     if (finish && finishes()) {
         // A face with a finish is shaded with it; a face without one keeps the plain shading
