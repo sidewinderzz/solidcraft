@@ -221,6 +221,7 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
                 let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
+                let pattern = sm.pattern_at(face);
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of
                 // a see-through one (drawn in the pass before its near side).
@@ -249,6 +250,12 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                 let gx = ((b[2] - a[2]) * (cc[1] - a[1]) - (cc[2] - a[2]) * (b[1] - a[1])) / area;
                 let gy = ((cc[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (cc[0] - a[0])) / area;
                 let tri_slope = gx.hypot(gy) as f32;
+                // A pixel's steps on this triangle, mm, as the GPU's `dpdx` and `dpdy` of the
+                // world position.
+                let steps = {
+                    let (e1, e2) = (wp[1] - wp[0], wp[2] - wp[0]);
+                    ((e1 * (cc[1] - a[1]) - e2 * (b[1] - a[1])) * (1.0 / area), (e2 * (b[0] - a[0]) - e1 * (cc[0] - a[0])) * (1.0 / area))
+                };
                 for y in y0 as usize..=y1 as usize {
                     for x in x0 as usize..=x1 as usize {
                         let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -311,6 +318,14 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                                 }
                             }
                             let n = (ns[0] * p0 + ns[1] * p1 + ns[2] * p2).normalized().unwrap_or(Vec3::Z);
+                            // A pattern: its colour at this point of the body.
+                            let base = match pattern {
+                                Some(shade) => {
+                                    let f = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
+                                    shade.seen(f(wp[0] * p0 + wp[1] * p1 + wp[2] * p2), f(steps.0), f(steps.1)).0.map(f64::from)
+                                }
+                                None => base,
+                            };
                             // The glass passes draw no cut face: a see-through body's was drawn
                             // in the solid pass. An open body has none: its back face is its
                             // other side, lit as it is without a section (the viewport's
@@ -693,6 +708,8 @@ mod tests {
             shown: 1.0,
             closed: true,
             hatch: Default::default(),
+            pattern: None,
+            face_patterns: Vec::new(),
             values: None,
             motion_slot: 0,
         };
