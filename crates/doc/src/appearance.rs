@@ -1661,6 +1661,24 @@ mod tests {
                     assert_eq!(preset.requirements, &[Requirement::OpaquePbr]);
                     recipes += 1;
                 }
+                // A wood's pattern averages to the preset's one colour, so the shaded view and
+                // everything that carries one colour per body agree on its tone.
+                if preset.category == Category::Wood {
+                    let look = preset.opaque_look().unwrap();
+                    let shade = look.pattern_shade(&crate::IDENTITY).unwrap();
+                    let mut sum = [0.0f64; 3];
+                    for i in 0..300 {
+                        for j in 0..110 {
+                            let (c, _) = shade.seen([i as f32 - 150.0, j as f32 - 55.0, 11.0], [0.3, 0.0, 0.0], [0.0, 0.3, 0.0]);
+                            for (total, channel) in sum.iter_mut().zip(c) {
+                                *total += f64::from(channel) * 255.0;
+                            }
+                        }
+                    }
+                    for (mean, want) in sum.map(|v| v / 33000.0).into_iter().zip(look.color) {
+                        assert!((mean / f64::from(want) - 1.0).abs() < 0.04, "{}: {mean} for {want}", preset.id);
+                    }
+                }
                 // Every wood is drawn with a procedural pattern, and nothing else is.
                 assert_eq!(preset.opaque_look().is_ok_and(|look| look.pattern.is_some()), preset.category == Category::Wood, "{}", preset.id);
             }
