@@ -1154,3 +1154,26 @@ fn a_procedural_pattern_survives_undo_save_reopen_and_copy_paste() {
     assert!(old.appearances.bodies.values().all(|l| l.pattern.is_none()));
     assert_eq!(old.to_json(), plain);
 }
+
+/// A starter wood is drawn with its procedural pattern, laid along the body's longest side
+/// about its middle; the library lists the pattern, and a metal has none.
+#[test]
+fn a_starter_wood_carries_its_pattern_along_the_bodys_longest_side() {
+    let mut s = fixture();
+    s.execute("appearance.assign", &json!({"bodies":["Specimen"],"appearance":"starter.wood.walnut-dark"})).unwrap();
+    let look = s.doc.appearances.bodies["Specimen"].clone();
+    assert_eq!(look.color, [99, 66, 43], "the look keeps its one colour for everything that carries one");
+    let pattern = look.pattern.clone().unwrap();
+    assert_eq!(serde_json::to_value(&pattern).unwrap()["fit"], "longest");
+    // The 10 x 20 x 5 box: the pattern runs along Y, across X, then Z, about the box's middle.
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "Specimen").unwrap();
+    let shade = s.doc.model_body_pattern(body).unwrap();
+    let rows = shade.to_pattern;
+    assert_eq!([rows[0][1], rows[1][0], rows[2][2].abs()], [1.0, 1.0, 1.0], "{rows:?}");
+    assert_eq!(shade.point([5.0, 10.0, 2.5]), [0.0, 0.0, 0.0], "the box's middle is the pattern's origin");
+    let library = s.execute("appearance.library", &json!({})).unwrap().to_string();
+    assert!(library.contains("\"fit\":\"longest\""), "the library lists the woods' patterns");
+    s.execute("appearance.assign", &json!({"bodies":["Specimen"],"appearance":"starter.metal.gold-warm"})).unwrap();
+    assert!(s.doc.appearances.bodies["Specimen"].pattern.is_none());
+}

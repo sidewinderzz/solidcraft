@@ -3098,7 +3098,7 @@ fn body_patterns(
     for (f, look) in patterned {
         let at = match made.iter().find(|(l, _)| *l == look) {
             Some((_, at)) => Some(*at),
-            None => look.pattern_shade(&b.source_transform).map(|shade| {
+            None => look.pattern_on(b).map(|shade| {
                 records.push((Vec::new(), record(&shade)));
                 made.push((look, records.len() - 1));
                 records.len() - 1

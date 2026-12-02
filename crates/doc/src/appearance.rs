@@ -100,6 +100,38 @@ impl Look {
     /// `frame` places in the model (`None`: a plain look, or a frame that cannot be undone).
     /// Pure arithmetic on the saved numbers: the body's shape is not read.
     pub fn pattern_shade(&self, frame: &crate::Mat) -> Option<solidcraft_viewport::pattern::PatternShade> {
+        self.pattern_in(frame, self.pattern.as_deref()?.direction)
+    }
+
+    /// The look's procedural pattern as the shaded view draws it on `body`: in the body's own
+    /// frame, or fitted to its box where the pattern asks for that (the box is the body's
+    /// outline box, which no mesh is made for).
+    pub fn pattern_on(&self, body: &crate::ModelBody) -> Option<solidcraft_viewport::pattern::PatternShade> {
+        match self.pattern.as_deref()?.fit {
+            None => self.pattern_shade(&body.source_transform),
+            Some(crate::procedural_appearance::Fit::Longest) => {
+                let b = body.outline_bounds();
+                let (low, high) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]);
+                if low.iter().chain(&high).any(|v| !v.is_finite()) || (0..3).any(|k| high[k] < low[k]) {
+                    return self.pattern_shade(&body.source_transform);
+                }
+                // The box's sides from longest to shortest (X before Y before Z where equal), as
+                // the frame's axes; the third turned so the frame is not mirrored.
+                let mut order = [0usize, 1, 2];
+                order.sort_by(|a, b| (high[*b] - low[*b]).total_cmp(&(high[*a] - low[*a])));
+                let odd = matches!(order, [0, 2, 1] | [1, 0, 2] | [2, 1, 0]);
+                let mut frame = [[0.0; 4]; 4];
+                for (column, axis) in order.into_iter().enumerate() {
+                    frame[column][axis] = if column == 2 && odd { -1.0 } else { 1.0 };
+                }
+                frame[3] = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, (low[2] + high[2]) / 2.0, 1.0];
+                self.pattern_in(&frame, [1.0, 0.0, 0.0])
+            }
+        }
+    }
+
+    /// The pattern in the frame `frame` places in the model, running along `direction` of it.
+    fn pattern_in(&self, frame: &crate::Mat, direction: [f64; 3]) -> Option<solidcraft_viewport::pattern::PatternShade> {
         use solidcraft_viewport::pattern as shown;
         let saved = self.pattern.as_deref()?;
         let back = crate::assembly::mat_inverse(frame)?;
@@ -144,10 +176,12 @@ impl Look {
         };
         // Model point to the body's own frame, then onto the pattern's axes, at its scale.
         let scale = if saved.scale.is_finite() && saved.scale > 0.0 { saved.scale } else { 1.0 };
-        let to_pattern = saved.frame().map(|axis| {
-            let row = |k: usize| (axis[0] * back[k][0] + axis[1] * back[k][1] + axis[2] * back[k][2]) / scale;
-            [row(0) as f32, row(1) as f32, row(2) as f32, row(3) as f32]
-        });
+        let axes = crate::procedural_appearance::Pattern::frame_along(direction);
+        let mut to_pattern = [[0.0f32; 4]; 3];
+        for ((to, axis), origin) in to_pattern.iter_mut().zip(axes).zip(saved.origin_mm) {
+            let row = |k: usize| axis[0] * back[k][0] + axis[1] * back[k][1] + axis[2] * back[k][2];
+            *to = [(row(0) / scale) as f32, (row(1) / scale) as f32, (row(2) / scale) as f32, ((row(3) - origin) / scale) as f32];
+        }
         to_pattern.iter().flatten().all(|v| v.is_finite()).then_some(shown::PatternShade { pattern, to_pattern })
     }
     /// Colour as 0–1 fractions.
@@ -526,7 +560,7 @@ impl Document {
     /// The procedural pattern a body's own look draws it with (face looks aside): `None` for a
     /// plain look.
     pub fn model_body_pattern(&self, body: &crate::ModelBody) -> Option<solidcraft_viewport::pattern::PatternShade> {
-        self.model_body_look(body)?.pattern_shade(&body.source_transform)
+        self.model_body_look(body)?.pattern_on(body)
     }
 
     /// Effective body opacity given an already-resolved [`Self::model_body_look`].
@@ -1616,13 +1650,19 @@ mod tests {
             for preset in STARTER_PACK {
                 if let Some(recipe) = preset.future_texture_recipe {
                     assert!(preset.name.contains("Uniform Preview"));
-                    assert!(preset.preview_note.contains("Uniform opaque preview only"));
+                    assert!(preset.preview_note.contains(if preset.category == Category::Wood {
+                        "Procedural 3D grain"
+                    } else {
+                        "Uniform opaque preview only"
+                    }));
                     assert_eq!(recipe.id, format!("{}.maps-v1", preset.id));
                     assert!(recipe.repeat_mm.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 10000.0));
                     assert_eq!(recipe.grain_axis, if preset.category == Category::Wood { Some(TextureAxis::V) } else { None });
                     assert_eq!(preset.requirements, &[Requirement::OpaquePbr]);
                     recipes += 1;
                 }
+                // Every wood is drawn with a procedural pattern, and nothing else is.
+                assert_eq!(preset.opaque_look().is_ok_and(|look| look.pattern.is_some()), preset.category == Category::Wood, "{}", preset.id);
             }
             assert!(recipes >= 14);
         }

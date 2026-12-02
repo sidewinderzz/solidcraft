@@ -72,7 +72,10 @@ pub struct AppearanceAssignParams {
     /// field. `layers`: up to 3 of `{color, strength, size_mm, stretch, cover}`, flecks laid
     /// over it. `roughness`: `[at the field's start, at its end]`, each 0…1. `direction`:
     /// `[x, y, z]` in the body's own frame (default `[1, 0, 0]`). `scale`: 0.001…1000 (1: the
-    /// lengths as given). Left out, the look keeps its own; `null` removes it.
+    /// lengths as given). `fit`: `"longest"` lays the pattern along the longest side of each
+    /// body's box, about the box's middle (`direction` is then not read). `origin_mm`:
+    /// `[along, across, across]`, where the pattern's origin lies from the frame's. The starter
+    /// woods carry theirs. Left out, the look keeps its own; `null` removes it.
     #[serde(default)]
     pub pattern: Option<Value>,
 }
@@ -326,6 +329,9 @@ pub struct StarterAppearance {
     pub opacity: f64,
     /// Its opaque PBR response; `null` for a recipe that has none (glass).
     pub pbr: Option<PbrReply>,
+    /// Its procedural pattern (the woods), as `appearance.assign` takes `pattern`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Value>,
     /// False for a recipe this build can't show (the glass ones need refraction).
     pub available: bool,
     /// What showing it needs: opaque_pbr, refraction, certified_thin_or_closed.

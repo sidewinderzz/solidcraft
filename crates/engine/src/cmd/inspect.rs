@@ -1517,6 +1517,7 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
             color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
             opacity: 1.0,
             pbr: preset.opaque_look().ok().and_then(|look| look.pbr).map(PbrReply::from),
+            pattern: preset.opaque_look().ok().and_then(|look| look.pattern).and_then(|p| serde_json::to_value(p).ok()),
             available: preset.is_opaque(),
             requirements: json!(preset.requirements),
             provenance: json!(preset.provenance),

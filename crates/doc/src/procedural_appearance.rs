@@ -24,6 +24,15 @@ pub enum Field {
     Bands,
 }
 
+/// How a pattern is laid on a body, where it is not laid in the body's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Along the longest side of the body's box, about the box's middle: the pattern's
+    /// direction is that side, and `direction` is not read.
+    Longest,
+}
+
 /// A bend of the field: noise that moves each point across the direction.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +110,13 @@ pub struct Pattern {
     /// How many times larger than its lengths the pattern is drawn.
     #[serde(default = "one")]
     pub scale: f64,
+    /// Laid on each body by its box (`None`: in the body's own frame, along `direction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<Fit>,
+    /// Where the pattern's own origin lies from the frame's (the body's own, or its box's
+    /// middle), mm along the pattern's axes: its direction, then the two across it.
+    #[serde(default, skip_serializing_if = "is_origin")]
+    pub origin_mm: [f64; 3],
 }
 
 #[derive(Deserialize)]
@@ -131,10 +147,18 @@ struct Wire {
     direction: [f64; 3],
     #[serde(default = "one")]
     scale: f64,
+    #[serde(default)]
+    fit: Option<Fit>,
+    #[serde(default)]
+    origin_mm: [f64; 3],
 }
 
 fn one() -> f64 {
     1.0
+}
+
+fn is_origin(v: &[f64; 3]) -> bool {
+    *v == [0.0; 3]
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -172,6 +196,8 @@ impl TryFrom<Wire> for Pattern {
             roughness: w.roughness,
             direction: w.direction,
             scale: w.scale,
+            fit: w.fit,
+            origin_mm: w.origin_mm,
         }
         .checked()
     }
@@ -190,6 +216,9 @@ impl Pattern {
         within("relief_mm", self.relief_mm, 0.0, 5.0)?;
         within("fibre_mm", self.fibre_mm, 0.01, 100.0)?;
         within("scale", self.scale, 0.001, 1000.0)?;
+        for along in self.origin_mm {
+            within("origin_mm", along, -1e6, 1e6)?;
+        }
         if self.warps.len() > MAX_WARPS {
             return Err(format!("`pattern.warps` holds at most {MAX_WARPS}"));
         }
@@ -230,7 +259,12 @@ impl Pattern {
     /// The pattern's frame: its direction and two directions square to it and to each other,
     /// each one long. The same direction always gives the same frame.
     pub fn frame(&self) -> [[f64; 3]; 3] {
-        let [x, y, z] = self.direction;
+        Self::frame_along(self.direction)
+    }
+
+    /// The frame of a pattern that runs along `direction`.
+    pub fn frame_along(direction: [f64; 3]) -> [[f64; 3]; 3] {
+        let [x, y, z] = direction;
         let length = (x * x + y * y + z * z).sqrt();
         let along = if length.is_finite() && length > 0.0 { [x / length, y / length, z / length] } else { along_x() };
         // Square to the direction: from the axis the direction leans on least.
@@ -265,6 +299,7 @@ mod tests {
         assert_eq!(pattern.scale, 1.0);
         let saved = serde_json::to_value(&pattern).unwrap();
         assert!(saved.get("warps").is_none() && saved.get("layers").is_none() && saved.get("seed").is_none());
+        assert!(saved.get("fit").is_none() && saved.get("origin_mm").is_none());
         assert_eq!(serde_json::from_value::<Pattern>(saved).unwrap(), pattern);
     }
 
@@ -296,6 +331,8 @@ mod tests {
             ("warps", json!(vec![json!({ "amount_mm": 1.0, "size_mm": 5.0 }); 3])),
             ("layers", json!([{ "color": [0, 0, 0], "strength": 2.0, "size_mm": 1.0, "cover": 0.5 }])),
             ("layers", json!(vec![json!({ "color": [0, 0, 0], "strength": 0.5, "size_mm": 1.0, "cover": 0.5 }); 4])),
+            ("fit", json!("widest")),
+            ("origin_mm", json!([0.0, 1e300, 0.0])),
             ("unknown", json!(1)),
         ] {
             assert!(with(key, value.clone()).is_err(), "{key}: {value}");
