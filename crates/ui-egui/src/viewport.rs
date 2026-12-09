@@ -1407,6 +1407,8 @@ fn base_scene_key_with_names(
     frame_ghosting(app).hash(&mut h);
     app.preferences.cosmetic_threads.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
+    // Procedural patterns are part of the material finish: without it bodies are plain.
+    crate::safe_graphics::material_finish(app).hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
     solidcraft_theme::vision().hash(&mut h);
     // Two themes may share a light/dark base while drawing different geometry colours.
@@ -4334,7 +4336,9 @@ fn body_scene(
                 made
             }
         };
-        if !faded && !colored {
+        // A pattern is part of the material finish: with the finish off in Preferences, or in
+        // safe graphics mode, a body is drawn in its look's one colour.
+        if !faded && !colored && crate::safe_graphics::material_finish(app) {
             body_patterns(scene_doc, b, &mut arena, &slots, face_looks);
         } else {
             arena.set_procedures(&b.name, Vec::new());

@@ -1142,6 +1142,14 @@ fn a_procedural_pattern_reaches_the_model_and_highlight_palettes() {
     assert_eq!(at(&highlight, part.body), record, "the highlight scene draws the same record");
     // The same scene built again gives the same palette: the record is not added twice.
     assert_eq!(build_scene(&app).palette.len(), scene.palette.len());
+    // A pattern is part of the material finish: with that off in Preferences the body is plain,
+    // and with it on again the pattern is back.
+    app.preferences.viewport_material_finish = false;
+    let unfinished = build_scene(&app);
+    assert!(unfinished.palette.materials().iter().all(|m| m.procedure == 0), "plain without the finish");
+    assert_eq!(unfinished.palette.len(), before.palette.len());
+    app.preferences.viewport_material_finish = true;
+    assert_ne!(at(&build_scene(&app), slots("Part").body), 0, "the pattern is back with the finish");
     app.run("appearance.assign", json!({"bodies": ["Part"], "color": "#a07850", "pattern": null})).unwrap();
     let after = build_scene(&app);
     assert!(after.palette.materials().iter().all(|m| m.procedure == 0), "plain again");
